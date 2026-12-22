@@ -13,7 +13,11 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-from backend.agent.investigation.schemas import InvestigationSubtask, SubtaskStatus
+from backend.agent.investigation.schemas import (
+    InvestigationSubtask,
+    PlannerEvaluationResult,
+    SubtaskStatus,
+)
 from backend.agent.investigation.state_store import InvestigationStateStore
 from backend.ai.service import LLMService
 from backend.ai.schemas import LLMRequest, Message, MessageRole
@@ -21,8 +25,14 @@ from backend.config import settings
 
 logger = logging.getLogger(__name__)
 
-PLANNER_SYSTEM_PROMPT = """You are an expert repository investigation architect.
-Given a complex user question about a software repository and an overview of the codebase, decompose the inquiry into 2 to 4 actionable, verifiable investigation subtasks for local investigation workers.
+PLANNER_SYSTEM_PROMPT = """You are an expert repository investigation architect and the sole owner of investigation planning.
+Given a user question about a software repository and an overview of the codebase, decompose the inquiry into 2 to 4 **broad, meaningful, non-overlapping** investigation subtasks for workers.
+
+Planning rules:
+- Each subtask must represent a complete, cohesive investigation responsibility (e.g., end-to-end authentication flow, API routing & middleware, data models & persistence).
+- Workers are self-sufficient: they will independently inspect related local files, functions, dependencies, and relationships inside their assigned area. Do NOT split a single flow into tiny single-file or single-symbol tasks.
+- Avoid overlapping target entities or duplicate questions across subtasks.
+- Include only genuine high-value areas required to answer the user's question.
 
 Each subtask must contain:
 1. "id": A unique identifier (e.g. "task_entrypoint", "task_auth_backend", "task_db_persistence").
@@ -50,6 +60,37 @@ Output ONLY a JSON array of subtasks matching this schema:
 ]
 ```
 Do NOT output commentary outside the JSON array.
+"""
+
+PLANNER_EVALUATOR_SYSTEM_PROMPT = """You are an expert repository investigation architect deciding whether collected evidence is sufficient to answer the user's question.
+
+Evaluate the completed tasks, verified findings, files read, and remaining coverage gaps against the ORIGINAL USER QUESTION.
+
+Stopping Policy — mark `"sufficient": true` when:
+- The original query can be answered accurately with sufficient evidence.
+- The important investigation areas are adequately covered.
+- Any remaining unknowns are minor, irrelevant, external libraries, or unlikely to change the conclusion.
+
+Only mark `"sufficient": false` when a **critical, material** piece of repository-local evidence needed to answer the user's question is genuinely missing.
+
+If additional investigation is required:
+- Create **few, broad, non-overlapping** tasks covering complete missing responsibilities.
+- Prefer consolidating related missing questions into ONE focused task rather than spawning multiple small workers.
+- Do NOT create tasks for:
+  - individual symbols, imports, third-party packages, framework utilities, or stdlib modules
+  - files or areas already covered by existing tasks or findings
+  - minor details that will not change the final answer
+  - placeholder or generic follow-up phrases
+
+Output ONLY a JSON object matching this schema:
+```json
+{
+  "sufficient": true,
+  "reasoning": "Concise explanation of why evidence is sufficient or what critical gap remains.",
+  "additional_tasks": []
+}
+```
+When `"sufficient"` is `false`, populate `"additional_tasks"` using the exact task schema (`id`, `title`, `description`, `target_entities`, `search_strategy`, `expected_output`, `completion_criteria`, `dependencies`). Do NOT output commentary outside the JSON object.
 """
 
 SYNTHESIZER_SYSTEM_PROMPT = """You are an expert technical documentation and code analysis synthesizer.
@@ -201,6 +242,128 @@ class MainInvestigationPlanner:
                 dependencies=["task_entrypoints_discovery"],
             ),
         ]
+
+    async def evaluate_evidence(
+        self,
+        question: str,
+        store: InvestigationStateStore,
+        repo_summary: str = "",
+    ) -> PlannerEvaluationResult:
+        """
+        Evaluate whether collected worker findings are sufficient to answer the original query.
+        Returns PlannerEvaluationResult indicating whether to synthesize immediately or run
+        additional broad, non-overlapping planner-approved tasks.
+        """
+        task_summary = store.format_task_summary()
+        dossier = store.format_evidence_dossier(max_chars=settings.investigation_max_observation_chars)
+
+        user_prompt = (
+            f"ORIGINAL USER QUESTION:\n{question}\n\n"
+            f"REPOSITORY OVERVIEW:\n{repo_summary or 'Full-stack application'}\n\n"
+            f"{task_summary}\n\n"
+            f"{dossier}\n\n"
+            "Decide whether this evidence is sufficient to answer the original question. "
+            "Respond ONLY with the JSON evaluation object."
+        )
+
+        request = LLMRequest(
+            messages=[
+                Message(role=MessageRole.SYSTEM, content=PLANNER_EVALUATOR_SYSTEM_PROMPT),
+                Message(role=MessageRole.USER, content=user_prompt),
+            ],
+            model=self.model,
+            temperature=0.1,
+            max_tokens=2048,
+        )
+
+        try:
+            resp = await self.llm_service.generate(request)
+            eval_data = self._extract_json_object(resp.content.strip())
+            if not eval_data or not isinstance(eval_data, dict):
+                logger.warning("[MainPlanner] Evaluation output was not valid JSON; defaulting to sufficient=True.")
+                return PlannerEvaluationResult(
+                    sufficient=True,
+                    reasoning="Evaluation response could not be parsed; proceeding to synthesis with collected evidence.",
+                    additional_tasks=[],
+                )
+
+            sufficient = bool(eval_data.get("sufficient", True))
+            reasoning = str(eval_data.get("reasoning", "")).strip()
+
+            if sufficient:
+                return PlannerEvaluationResult(sufficient=True, reasoning=reasoning, additional_tasks=[])
+
+            raw_tasks = eval_data.get("additional_tasks", [])
+            if not isinstance(raw_tasks, list) or not raw_tasks:
+                return PlannerEvaluationResult(
+                    sufficient=True,
+                    reasoning=reasoning or "No actionable additional tasks proposed; proceeding to synthesis.",
+                    additional_tasks=[],
+                )
+
+            candidate_tasks = self._validate_and_build_subtasks(raw_tasks)
+            deduped_tasks: List[InvestigationSubtask] = []
+            seen_new_ids = set(store.tasks.keys())
+
+            for task in candidate_tasks:
+                # Ensure unique ID across entire store
+                if task.id in seen_new_ids:
+                    suffix = 1
+                    while f"{task.id}_{suffix}" in seen_new_ids:
+                        suffix += 1
+                    task.id = f"{task.id}_{suffix}"
+
+                if store.has_semantic_duplicate(task):
+                    logger.info(f"[MainPlanner] Skipped duplicate follow-up task '{task.id}': {task.title}")
+                    continue
+
+                seen_new_ids.add(task.id)
+                deduped_tasks.append(task)
+
+            if not deduped_tasks:
+                return PlannerEvaluationResult(
+                    sufficient=True,
+                    reasoning=reasoning or "All proposed follow-up tasks overlap existing coverage; proceeding to synthesis.",
+                    additional_tasks=[],
+                )
+
+            return PlannerEvaluationResult(
+                sufficient=False,
+                reasoning=reasoning,
+                additional_tasks=deduped_tasks,
+            )
+        except Exception as e:
+            logger.warning(f"[MainPlanner] Evidence evaluation failed: {e}. Proceeding to synthesis.")
+            return PlannerEvaluationResult(
+                sufficient=True,
+                reasoning=f"Evaluation failed ({e}); proceeding to synthesis with collected evidence.",
+                additional_tasks=[],
+            )
+
+    def _extract_json_object(self, text: str) -> Optional[Dict[str, Any]]:
+        try:
+            val = json.loads(text)
+            if isinstance(val, dict):
+                return val
+        except Exception:
+            pass
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+        if m:
+            try:
+                val = json.loads(m.group(1))
+                if isinstance(val, dict):
+                    return val
+            except Exception:
+                pass
+        m2 = re.search(r"(\{.*\})", text, re.DOTALL)
+        if m2:
+            try:
+                val = json.loads(m2.group(1))
+                if isinstance(val, dict):
+                    return val
+            except Exception:
+                pass
+        return None
 
     async def synthesize_answer(self, question: str, store: InvestigationStateStore) -> str:
         """

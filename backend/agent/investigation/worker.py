@@ -42,7 +42,7 @@ Identify:
 - What evidence would be sufficient to answer the task.
 - What remains unknown.
 
-Investigate the assigned subtask, not the entire repository.
+Investigate the assigned subtask completely, not the entire repository. You are expected to independently follow relevant repository-local files, functions, dependencies, and relationships needed to fulfill your assigned responsibility — do not stop early and defer related local code to another agent.
 
 ## 2. Investigate using tools
 
@@ -123,17 +123,22 @@ When the task is sufficiently supported, call `final_answer` using the required 
       "summary": "Specific fact verified in this code range",
       "code_excerpt": "short snippet or key lines directly from source",
       "finding_type": "SOURCE_IMPLEMENTATION",
-      "discovered_dependencies": ["relatedFunctionOrFile"]
+      "discovered_dependencies": []
     }
   ],
   "files_skipped": [
     {"path": "unneeded/file.js", "reason": "Only test mock, not production logic"}
   ],
-  "coverage_gaps": ["any specific question or code path that could not be verified"],
-  "discovered_next_steps": ["next area to investigate if any"],
-  "limitations": ["anything that could not be found or verified"]
+  "coverage_gaps": [],
+  "discovered_next_steps": [],
+  "limitations": []
 }
 ```
+
+Field guidance:
+- `discovered_dependencies`: Optional. Include **only** unresolved **repository-local** files or project-defined symbols that could not be inspected within this task. Do **NOT** list standard library, framework, or third-party packages (e.g., `jwt`, `bcrypt`, `HTTPException`, `status`, `Session`, `router`, `bodyParser`, `logger`), task IDs, or files you already read. Leave as `[]` if none.
+- `discovered_next_steps`: Optional. Include **only** genuine, material unresolved information gaps that would materially change the final answer. Leave as `[]` if your assigned responsibility is sufficiently covered.
+- Never copy placeholder text into any JSON array.
 
 Include:
 
@@ -574,38 +579,15 @@ class LocalInvestigationWorker:
                 answer_raw = parsed.get("answer", resp.content) if action == "final_answer" else resp.content
                 parsed_json = self._extract_json(answer_raw)
                 if parsed_json and isinstance(parsed_json, dict):
-                    raw_findings = parsed_json.get("findings", [])
-                    for rf in raw_findings:
-                        if isinstance(rf, dict) and rf.get("file_path") and rf.get("summary"):
-                            findings.append(
-                                EvidenceCard(
-                                    id=f"ev_{uuid.uuid4().hex[:8]}",
-                                    task_id=subtask.id,
-                                    file_path=rf.get("file_path", "").strip(),
-                                    line_start=rf.get("line_start"),
-                                    line_end=rf.get("line_end"),
-                                    symbol_name=rf.get("symbol_name"),
-                                    finding_type=FindingType(rf.get("finding_type", "SOURCE_IMPLEMENTATION")) if rf.get("finding_type") in FindingType.__members__ else FindingType.SOURCE_IMPLEMENTATION,
-                                    summary=rf.get("summary", "").strip(),
-                                    code_excerpt=rf.get("code_excerpt"),
-                                    discovered_dependencies=rf.get("discovered_dependencies", []),
-                                )
-                            )
-                    def _to_str_list(v: Any) -> List[str]:
-                        if isinstance(v, list):
-                            return [str(x.get("description") or x.get("reason") or x) if isinstance(x, dict) else str(x) for x in v]
-                        if isinstance(v, str) and v.strip():
-                            return [v.strip()]
-                        return []
-
-                    limitations = _to_str_list(parsed_json.get("limitations"))
-                    discovered_next = _to_str_list(parsed_json.get("discovered_next_steps"))
-                    coverage_gaps = _to_str_list(parsed_json.get("coverage_gaps"))
-                    for sk in parsed_json.get("files_skipped", []):
-                        if isinstance(sk, dict) and sk.get("path"):
-                            files_skipped.append({"path": str(sk["path"]), "reason": str(sk.get("reason", "Skipped by agent"))})
-                        elif isinstance(sk, str):
-                            files_skipped.append({"path": sk, "reason": "Skipped by agent"})
+                    (
+                        new_findings,
+                        limitations,
+                        discovered_next,
+                        coverage_gaps,
+                        new_skipped,
+                    ) = self._parse_structured_output(parsed_json, subtask.id, files_read)
+                    findings.extend(new_findings)
+                    files_skipped.extend(new_skipped)
 
                 duration_ms = (time.perf_counter() - start_time) * 1000
                 # Fix A: Task success strictly depends on required objectives being satisfied with valid findings
@@ -643,38 +625,15 @@ class LocalInvestigationWorker:
                     direct_json = None
 
                 if direct_json and isinstance(direct_json, dict) and ("summary" in direct_json or "findings" in direct_json):
-                    raw_findings = direct_json.get("findings", [])
-                    for rf in raw_findings:
-                        if isinstance(rf, dict) and rf.get("file_path") and rf.get("summary"):
-                            findings.append(
-                                EvidenceCard(
-                                    id=f"ev_{uuid.uuid4().hex[:8]}",
-                                    task_id=subtask.id,
-                                    file_path=rf.get("file_path", "").strip(),
-                                    line_start=rf.get("line_start"),
-                                    line_end=rf.get("line_end"),
-                                    symbol_name=rf.get("symbol_name"),
-                                    finding_type=FindingType(rf.get("finding_type", "SOURCE_IMPLEMENTATION")) if rf.get("finding_type") in FindingType.__members__ else FindingType.SOURCE_IMPLEMENTATION,
-                                    summary=rf.get("summary", "").strip(),
-                                    code_excerpt=rf.get("code_excerpt"),
-                                    discovered_dependencies=rf.get("discovered_dependencies", []),
-                                )
-                            )
-                    def _to_str_list(v: Any) -> List[str]:
-                        if isinstance(v, list):
-                            return [str(x.get("description") or x.get("reason") or x) if isinstance(x, dict) else str(x) for x in v]
-                        if isinstance(v, str) and v.strip():
-                            return [v.strip()]
-                        return []
-
-                    limitations = _to_str_list(direct_json.get("limitations"))
-                    discovered_next = _to_str_list(direct_json.get("discovered_next_steps"))
-                    coverage_gaps = _to_str_list(direct_json.get("coverage_gaps"))
-                    for sk in direct_json.get("files_skipped", []):
-                        if isinstance(sk, dict) and sk.get("path"):
-                            files_skipped.append({"path": str(sk["path"]), "reason": str(sk.get("reason", "Skipped by agent"))})
-                        elif isinstance(sk, str):
-                            files_skipped.append({"path": sk, "reason": "Skipped by agent"})
+                    (
+                        new_findings,
+                        limitations,
+                        discovered_next,
+                        coverage_gaps,
+                        new_skipped,
+                    ) = self._parse_structured_output(direct_json, subtask.id, files_read)
+                    findings.extend(new_findings)
+                    files_skipped.extend(new_skipped)
 
                     duration_ms = (time.perf_counter() - start_time) * 1000
                     is_satisfied = len(findings) > 0
@@ -822,6 +781,133 @@ class LocalInvestigationWorker:
             text = text[:self.max_observation_chars] + f"\n\n[Observation capped at {self.max_observation_chars} chars. Use targeted line ranges or pagination to inspect further.]"
 
         return f"[{tool_name} SUCCESS]\n{text}"
+
+    _PLACEHOLDER_PATTERNS = {
+        "next area to investigate if any",
+        "relatedfunctionorfile",
+        "any specific question or code path that could not be verified",
+        "anything that could not be found or verified",
+        "none",
+        "none specified",
+        "n/a",
+        "na",
+        "tbd",
+        "unknown",
+    }
+
+    _IGNORED_EXTERNAL_DEPS = {
+        "jwt", "pyjwt", "jsonwebtoken", "bcrypt", "bcryptjs", "passlib",
+        "httpexception", "status", "fastapi", "apirouter", "router",
+        "depends", "session", "sqlalchemy", "pydantic", "basemodel",
+        "express", "bodyparser", "body-parser", "cors", "dotenv", "helmet",
+        "morgan", "logger", "logging", "os", "sys", "re", "json", "time",
+        "datetime", "typing", "pathlib", "uuid", "asyncio", "httpx", "requests",
+        "react", "next", "console", "math",
+    }
+
+    @classmethod
+    def _sanitize_discovery_items(
+        cls,
+        items: List[str],
+        *,
+        is_dependency: bool = False,
+        files_read: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Filter empty strings, placeholders, task IDs, duplicates, and external library noise."""
+        read_paths = set()
+        read_basenames = set()
+        for entry in files_read or []:
+            base = str(entry).split(":", 1)[0].strip().replace("\\", "/").lower()
+            if base:
+                read_paths.add(base)
+                read_basenames.add(base.rsplit("/", 1)[-1])
+
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for raw in items:
+            item = str(raw).strip()
+            if not item:
+                continue
+            low = item.lower()
+            # Drop prompt placeholders and trivial non-answers
+            if low in cls._PLACEHOLDER_PATTERNS:
+                continue
+            if "next area to investigate" in low or "if any" == low:
+                continue
+            # Drop task IDs leaked as dependencies (e.g. task_route_mapping, task_discovered_5)
+            if is_dependency and low.startswith("task_"):
+                continue
+            # Drop common stdlib / framework / third-party symbols
+            if is_dependency and low in cls._IGNORED_EXTERNAL_DEPS:
+                continue
+            # Drop files already inspected by this worker
+            if is_dependency:
+                norm_path = low.replace("\\", "/")
+                if norm_path in read_paths or (norm_path.rsplit("/", 1)[-1] in read_basenames and "." in norm_path):
+                    continue
+            if low in seen:
+                continue
+            seen.add(low)
+            cleaned.append(item)
+        return cleaned
+
+    def _parse_structured_output(
+        self,
+        payload: Dict[str, Any],
+        task_id: str,
+        files_read: List[str],
+    ) -> tuple[List[EvidenceCard], List[str], List[str], List[str], List[Dict[str, str]]]:
+        """Parse and sanitize structured worker JSON output for both final_answer and direct_json paths."""
+        def _to_str_list(v: Any) -> List[str]:
+            if isinstance(v, list):
+                return [
+                    str(x.get("description") or x.get("reason") or x) if isinstance(x, dict) else str(x)
+                    for x in v
+                ]
+            if isinstance(v, str) and v.strip():
+                return [v.strip()]
+            return []
+
+        parsed_findings: List[EvidenceCard] = []
+        for rf in payload.get("findings", []):
+            if isinstance(rf, dict) and rf.get("file_path") and rf.get("summary"):
+                raw_deps = _to_str_list(rf.get("discovered_dependencies", []))
+                clean_deps = self._sanitize_discovery_items(
+                    raw_deps,
+                    is_dependency=True,
+                    files_read=files_read,
+                )
+                parsed_findings.append(
+                    EvidenceCard(
+                        id=f"ev_{uuid.uuid4().hex[:8]}",
+                        task_id=task_id,
+                        file_path=rf.get("file_path", "").strip(),
+                        line_start=rf.get("line_start"),
+                        line_end=rf.get("line_end"),
+                        symbol_name=rf.get("symbol_name"),
+                        finding_type=(
+                            FindingType(rf.get("finding_type", "SOURCE_IMPLEMENTATION"))
+                            if rf.get("finding_type") in FindingType.__members__
+                            else FindingType.SOURCE_IMPLEMENTATION
+                        ),
+                        summary=rf.get("summary", "").strip(),
+                        code_excerpt=rf.get("code_excerpt"),
+                        discovered_dependencies=clean_deps,
+                    )
+                )
+
+        parsed_limitations = self._sanitize_discovery_items(_to_str_list(payload.get("limitations")))
+        parsed_next = self._sanitize_discovery_items(_to_str_list(payload.get("discovered_next_steps")))
+        parsed_gaps = self._sanitize_discovery_items(_to_str_list(payload.get("coverage_gaps")))
+
+        parsed_skipped: List[Dict[str, str]] = []
+        for sk in payload.get("files_skipped", []):
+            if isinstance(sk, dict) and sk.get("path"):
+                parsed_skipped.append({"path": str(sk["path"]), "reason": str(sk.get("reason", "Skipped by agent"))})
+            elif isinstance(sk, str) and sk.strip():
+                parsed_skipped.append({"path": sk.strip(), "reason": "Skipped by agent"})
+
+        return parsed_findings, parsed_limitations, parsed_next, parsed_gaps, parsed_skipped
 
     def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
         try:

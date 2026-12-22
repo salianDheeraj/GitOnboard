@@ -1,11 +1,14 @@
 """
-Investigation Orchestrator: Connects Main LLM Planner + Local Worker + Persistent State.
+Investigation Orchestrator: Planner-Owned, Worker-Execution Model.
+
+Flow:
+  Planner -> Initial Workers -> Planner Evaluation -> Optional Additional Workers -> Final Answer
 
 Features:
-- Adaptive plan expansion (Phase 4): checks worker discovered_next_steps and adds tasks.
-- Token and turn budgeting (Phase 4).
-- Completion and claim verification integration (Phase 5).
-- SSE streaming callback support (Phase 6).
+- Planner is the sole owner of task creation and stopping decisions.
+- Workers independently investigate their assigned areas without spawning subagents.
+- Semantic deduplication via InvestigationStateStore prevents overlapping responsibilities.
+- SSE streaming callback support preserved for UI compatibility.
 """
 from __future__ import annotations
 
@@ -119,225 +122,287 @@ class InvestigationOrchestrator:
             "current_task": "Awaiting worker evidence collection",
         })
 
-        # 2. Sequential Execution Loop: Dispatch ready tasks to Local Worker one-by-one
+        # 2. Planner-owned wave execution loop:
+        #    Initial Workers -> Planner Evaluation -> Optional Additional Workers -> Stop when sufficient
         tasks_executed = 0
         total_prompt_tokens = 0
         total_completion_tokens = 0
         all_turns = []
 
         while tasks_executed < self.max_total_tasks:
-            ready_tasks = store.get_ready_tasks()
-            if not ready_tasks:
-                break
+            wave_executed = 0
 
-            current_task = ready_tasks[0]
-            current_task.status = SubtaskStatus.RUNNING
-            worker_id = f"worker-{current_task.id}"
+            # Execute all ready tasks in the current planner-approved wave
+            while tasks_executed < self.max_total_tasks:
+                ready_tasks = store.get_ready_tasks()
+                if not ready_tasks:
+                    break
 
-            is_worker_local = (getattr(self.worker, "provider", "ollama") != "cloud")
-            worker_role = "Local Repository Explorer" if is_worker_local else "Cloud Repository Explorer"
+                current_task = ready_tasks[0]
+                current_task.status = SubtaskStatus.RUNNING
+                worker_id = f"worker-{current_task.id}"
 
-            await self._emit_event({
-                "type": "agent-spawn",
-                "agent_id": worker_id,
-                "role": worker_role,
-                "model": getattr(self.worker, "model", "qwen2.5-coder:3b"),
-                "provider": getattr(self.worker, "provider", "ollama"),
-                "is_local": is_worker_local,
-                "status": "running",
-                "current_task": current_task.title,
-                "task_id": current_task.id,
-                "acceptance_criteria": current_task.completion_criteria or current_task.expected_output,
-            })
+                is_worker_local = (getattr(self.worker, "provider", "ollama") != "cloud")
+                worker_role = "Local Repository Explorer" if is_worker_local else "Cloud Repository Explorer"
 
-            await self._emit_event({
-                "type": "task-update",
-                "task_id": current_task.id,
-                "status": "RUNNING",
-                "assigned_agent": worker_id,
-                "message": f"Worker active on: {current_task.title}",
-            })
+                await self._emit_event({
+                    "type": "agent-spawn",
+                    "agent_id": worker_id,
+                    "role": worker_role,
+                    "model": getattr(self.worker, "model", "qwen2.5-coder:3b"),
+                    "provider": getattr(self.worker, "provider", "ollama"),
+                    "is_local": is_worker_local,
+                    "status": "running",
+                    "current_task": current_task.title,
+                    "task_id": current_task.id,
+                    "acceptance_criteria": current_task.completion_criteria or current_task.expected_output,
+                })
 
-            # Retrieve verified findings from previously completed tasks to prevent redundant investigation
-            prior_findings = store.get_all_findings()
+                await self._emit_event({
+                    "type": "task-update",
+                    "task_id": current_task.id,
+                    "status": "RUNNING",
+                    "assigned_agent": worker_id,
+                    "message": f"Worker active on: {current_task.title}",
+                })
 
-            # Execute subtask with complete context and hard timeout guarantee
-            # Explicitly reset per-agent state before execution to ensure complete isolation
-            if hasattr(self.worker, "reset_active_state"):
-                self.worker.reset_active_state()
+                # Retrieve verified findings from previously completed tasks to prevent redundant investigation
+                prior_findings = store.get_all_findings()
 
-            worker_result = None
-            turns = []
-            try:
-                worker_res = await asyncio.wait_for(
-                    self.worker.execute_subtask(
-                        subtask=current_task,
-                        user_question=question,
-                        repo_context=repo_summary,
-                        prior_findings=prior_findings,
-                    ),
-                    timeout=self.subtask_timeout,
-                )
-                if isinstance(worker_res, tuple) and len(worker_res) == 2:
-                    worker_result, turns = worker_res
-                else:
-                    worker_result = worker_res
-                    turns = []
-            except asyncio.TimeoutError:
-                logger.error(f"[InvestigationOrchestrator] Subtask '{current_task.id}' timed out after {self.subtask_timeout}s.")
-                # Harvest partial progress from worker if available
-                p_read = list(getattr(self.worker, "_active_files_read", []))
-                p_inspected = list(getattr(self.worker, "_active_files_inspected", []))
-                p_findings = list(getattr(self.worker, "_active_findings", []))
-                p_turns = list(getattr(self.worker, "_active_turns", []))
-                turns = p_turns
-
-                worker_result = WorkerTaskResult(
-                    task_id=current_task.id,
-                    status=SubtaskStatus.TIMED_OUT,
-                    findings=p_findings,
-                    files_read=p_read,
-                    files_inspected=p_inspected,
-                    error=f"Worker execution timed out after {int(self.subtask_timeout)} seconds without completing.",
-                    coverage_gaps=["Task execution reached absolute timeout before completing all verification checks."],
-                    limitations=["Subtask timed out before completing downstream traces; recorded inspected files preserved."],
-                )
-            except Exception as e:
-                logger.exception(f"[InvestigationOrchestrator] Subtask '{current_task.id}' raised unexpected error: {e}")
-                p_read = list(getattr(self.worker, "_active_files_read", []))
-                p_inspected = list(getattr(self.worker, "_active_files_inspected", []))
-                p_findings = list(getattr(self.worker, "_active_findings", []))
-                p_turns = list(getattr(self.worker, "_active_turns", []))
-                turns = p_turns
-
-                worker_result = WorkerTaskResult(
-                    task_id=current_task.id,
-                    status=SubtaskStatus.FAILED,
-                    findings=p_findings,
-                    files_read=p_read,
-                    files_inspected=p_inspected,
-                    error=f"Worker crashed: {str(e)}",
-                    coverage_gaps=[f"Worker error: {str(e)}"],
-                    limitations=["Execution halted due to unhandled exception; recorded findings preserved."],
-                )
-            finally:
-                # Cleanly clear worker active state so timer or partial findings from this task cannot bleed into next task
                 if hasattr(self.worker, "reset_active_state"):
                     self.worker.reset_active_state()
 
-            all_turns.extend(turns)
-            store.turns_history.extend(turns)
-            store.record_worker_result(worker_result)
-            tasks_executed += 1
+                worker_result = None
+                turns = []
+                try:
+                    worker_res = await asyncio.wait_for(
+                        self.worker.execute_subtask(
+                            subtask=current_task,
+                            user_question=question,
+                            repo_context=repo_summary,
+                            prior_findings=prior_findings,
+                        ),
+                        timeout=self.subtask_timeout,
+                    )
+                    if isinstance(worker_res, tuple) and len(worker_res) == 2:
+                        worker_result, turns = worker_res
+                    else:
+                        worker_result = worker_res
+                        turns = []
+                except asyncio.TimeoutError:
+                    logger.error(f"[InvestigationOrchestrator] Subtask '{current_task.id}' timed out after {self.subtask_timeout}s.")
+                    p_read = list(getattr(self.worker, "_active_files_read", []))
+                    p_inspected = list(getattr(self.worker, "_active_files_inspected", []))
+                    p_findings = list(getattr(self.worker, "_active_findings", []))
+                    p_turns = list(getattr(self.worker, "_active_turns", []))
+                    turns = p_turns
 
-            total_prompt_tokens += getattr(worker_result, "prompt_tokens", 0)
-            total_completion_tokens += getattr(worker_result, "completion_tokens", 0)
+                    worker_result = WorkerTaskResult(
+                        task_id=current_task.id,
+                        status=SubtaskStatus.TIMED_OUT,
+                        findings=p_findings,
+                        files_read=p_read,
+                        files_inspected=p_inspected,
+                        error=f"Worker execution timed out after {int(self.subtask_timeout)} seconds without completing.",
+                        coverage_gaps=["Task execution reached absolute timeout before completing all verification checks."],
+                        limitations=["Subtask timed out before completing downstream traces; recorded inspected files preserved."],
+                    )
+                except Exception as e:
+                    logger.exception(f"[InvestigationOrchestrator] Subtask '{current_task.id}' raised unexpected error: {e}")
+                    p_read = list(getattr(self.worker, "_active_files_read", []))
+                    p_inspected = list(getattr(self.worker, "_active_files_inspected", []))
+                    p_findings = list(getattr(self.worker, "_active_findings", []))
+                    p_turns = list(getattr(self.worker, "_active_turns", []))
+                    turns = p_turns
 
-            # Emit token update event
+                    worker_result = WorkerTaskResult(
+                        task_id=current_task.id,
+                        status=SubtaskStatus.FAILED,
+                        findings=p_findings,
+                        files_read=p_read,
+                        files_inspected=p_inspected,
+                        error=f"Worker crashed: {str(e)}",
+                        coverage_gaps=[f"Worker error: {str(e)}"],
+                        limitations=["Execution halted due to unhandled exception; recorded findings preserved."],
+                    )
+                finally:
+                    if hasattr(self.worker, "reset_active_state"):
+                        self.worker.reset_active_state()
+
+                all_turns.extend(turns)
+                store.turns_history.extend(turns)
+                store.record_worker_result(worker_result)
+                tasks_executed += 1
+                wave_executed += 1
+
+                total_prompt_tokens += getattr(worker_result, "prompt_tokens", 0)
+                total_completion_tokens += getattr(worker_result, "completion_tokens", 0)
+
+                await self._emit_event({
+                    "type": "token-update",
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "total_tokens": total_prompt_tokens + total_completion_tokens,
+                    "task_id": current_task.id,
+                })
+
+                for f in worker_result.findings:
+                    await self._emit_event({
+                        "type": "finding-saved",
+                        "finding": {
+                            "id": f.id,
+                            "task_id": f.task_id,
+                            "file_path": f.file_path,
+                            "line_start": f.line_start,
+                            "line_end": f.line_end,
+                            "symbol_name": f.symbol_name,
+                            "finding_type": f.finding_type.value,
+                            "summary": f.summary,
+                            "code_excerpt": f.code_excerpt,
+                            "confidence": f.confidence,
+                        },
+                    })
+
+                worker_summary = (
+                    f"Inspected {len(worker_result.files_inspected)} files, {len(worker_result.findings)} findings verified."
+                    if worker_result.status == SubtaskStatus.COMPLETED
+                    else f"Task ended: {worker_result.error or 'Incomplete investigation'}"
+                )
+
+                await self._emit_event({
+                    "type": "agent-update",
+                    "agent_id": worker_id,
+                    "status": "completed" if worker_result.status == SubtaskStatus.COMPLETED else "failed",
+                    "summary": worker_summary,
+                    "files_read": worker_result.files_read,
+                    "files_skipped": worker_result.files_skipped,
+                    "read_failures": worker_result.read_failures,
+                    "coverage_gaps": worker_result.coverage_gaps,
+                })
+
+                await self._emit_event({
+                    "type": "task-update",
+                    "task_id": current_task.id,
+                    "status": current_task.status.value,
+                    "findings_count": len(worker_result.findings),
+                    "files_inspected": worker_result.files_inspected,
+                    "files_read": worker_result.files_read,
+                    "coverage_gaps": worker_result.coverage_gaps,
+                    "reason_failed": worker_result.error,
+                })
+
+                await self._emit_event({
+                    "type": "memory-update",
+                    "agent_id": worker_id,
+                    "task_id": current_task.id,
+                    "findings_count": len(worker_result.findings),
+                    "files_read_count": len(worker_result.files_read),
+                    "title": f"Worker returned {len(worker_result.findings)} verified findings and {len(worker_result.files_read)} inspected files to main agent memory",
+                    "findings": [
+                        {"summary": f.summary, "file_path": f.file_path, "symbol_name": f.symbol_name}
+                        for f in worker_result.findings
+                    ],
+                    "files_read": worker_result.files_read,
+                    "coverage_gaps": worker_result.coverage_gaps,
+                })
+
+            # Stop if safety budget reached or no worker ran in this wave
+            if wave_executed == 0 or tasks_executed >= self.max_total_tasks:
+                break
+
+            # Planner Evaluation: Sole authority on whether evidence is sufficient or more tasks are needed
             await self._emit_event({
-                "type": "token-update",
-                "prompt_tokens": total_prompt_tokens,
-                "completion_tokens": total_completion_tokens,
-                "total_tokens": total_prompt_tokens + total_completion_tokens,
-                "task_id": current_task.id,
+                "type": "agent-update",
+                "agent_id": "planner-main",
+                "status": "running",
+                "current_task": "Evaluating evidence sufficiency",
             })
 
-            # Emit findings
-            for f in worker_result.findings:
+            eval_result = await self.planner.evaluate_evidence(
+                question=question,
+                store=store,
+                repo_summary=repo_summary,
+            )
+
+            if eval_result.sufficient or not eval_result.additional_tasks:
+                logger.info(
+                    f"[InvestigationOrchestrator] Planner determined evidence is sufficient "
+                    f"after {tasks_executed} tasks. Reason: {eval_result.reasoning}"
+                )
+                break
+
+            available_slots = self.max_total_tasks - len(store.tasks)
+            if available_slots <= 0:
+                logger.info(
+                    f"[InvestigationOrchestrator] Safety task ceiling reached ({len(store.tasks)}/{self.max_total_tasks}); "
+                    f"proceeding to synthesis."
+                )
+                break
+
+            added_count = 0
+            for candidate in eval_result.additional_tasks:
+                if added_count >= available_slots:
+                    logger.info(
+                        f"[InvestigationOrchestrator] Skipping planner follow-up task '{candidate.id}' "
+                        f"due to safety ceiling ({self.max_total_tasks})."
+                    )
+                    break
+
+                if store.has_semantic_duplicate(candidate):
+                    logger.info(
+                        f"[InvestigationOrchestrator] Skipping duplicate planner follow-up task "
+                        f"'{candidate.id}': {candidate.title}"
+                    )
+                    continue
+
+                # Ensure unique ID in store
+                task_id = candidate.id
+                if task_id in store.tasks:
+                    suffix = 1
+                    while f"{task_id}_{suffix}" in store.tasks:
+                        suffix += 1
+                    task_id = f"{task_id}_{suffix}"
+
+                new_task = store.create_task(
+                    task_id=task_id,
+                    title=candidate.title,
+                    description=candidate.description,
+                    target_entities=candidate.target_entities,
+                    search_strategy=candidate.search_strategy,
+                    expected_output=candidate.expected_output,
+                    completion_criteria=candidate.completion_criteria,
+                    dependencies=[d for d in candidate.dependencies if d in store.tasks],
+                )
+                added_count += 1
+                logger.info(
+                    f"[InvestigationOrchestrator] Planner approved follow-up task '{new_task.id}': "
+                    f"{new_task.title} (total tasks: {len(store.tasks)}/{self.max_total_tasks})"
+                )
                 await self._emit_event({
-                    "type": "finding-saved",
-                    "finding": {
-                        "id": f.id,
-                        "task_id": f.task_id,
-                        "file_path": f.file_path,
-                        "line_start": f.line_start,
-                        "line_end": f.line_end,
-                        "symbol_name": f.symbol_name,
-                        "finding_type": f.finding_type.value,
-                        "summary": f.summary,
-                        "code_excerpt": f.code_excerpt,
-                        "confidence": f.confidence,
+                    "type": "task-discovered",
+                    "task": {
+                        "id": new_task.id,
+                        "title": new_task.title,
+                        "description": new_task.description,
+                        "target_entities": new_task.target_entities,
+                        "status": new_task.status.value,
+                        "dependencies": new_task.dependencies,
                     },
                 })
 
-            worker_summary = (
-                f"Inspected {len(worker_result.files_inspected)} files, {len(worker_result.findings)} findings verified."
-                if worker_result.status == SubtaskStatus.COMPLETED
-                else f"Task ended: {worker_result.error or 'Incomplete investigation'}"
-            )
+            if added_count == 0:
+                logger.info(
+                    "[InvestigationOrchestrator] No unique follow-up tasks added after planner evaluation; "
+                    "proceeding to synthesis."
+                )
+                break
 
             await self._emit_event({
                 "type": "agent-update",
-                "agent_id": worker_id,
-                "status": "completed" if worker_result.status == SubtaskStatus.COMPLETED else "failed",
-                "summary": worker_summary,
-                "files_read": worker_result.files_read,
-                "files_skipped": worker_result.files_skipped,
-                "read_failures": worker_result.read_failures,
-                "coverage_gaps": worker_result.coverage_gaps,
+                "agent_id": "planner-main",
+                "status": "waiting",
+                "current_task": f"Awaiting {added_count} planner-approved follow-up worker(s)",
             })
-
-            await self._emit_event({
-                "type": "task-update",
-                "task_id": current_task.id,
-                "status": current_task.status.value,
-                "findings_count": len(worker_result.findings),
-                "files_inspected": worker_result.files_inspected,
-                "files_read": worker_result.files_read,
-                "coverage_gaps": worker_result.coverage_gaps,
-                "reason_failed": worker_result.error,
-            })
-
-            # Explicitly emit contribution to shared investigation memory dossier
-            await self._emit_event({
-                "type": "memory-update",
-                "agent_id": worker_id,
-                "task_id": current_task.id,
-                "findings_count": len(worker_result.findings),
-                "files_read_count": len(worker_result.files_read),
-                "title": f"Worker returned {len(worker_result.findings)} verified findings and {len(worker_result.files_read)} inspected files to main agent memory",
-                "findings": [
-                    {"summary": f.summary, "file_path": f.file_path, "symbol_name": f.symbol_name}
-                    for f in worker_result.findings
-                ],
-                "files_read": worker_result.files_read,
-                "coverage_gaps": worker_result.coverage_gaps,
-            })
-
-            # Adaptive Discovery: Dynamically spawn follow-up subtasks/subagents based on findings & discovered next steps
-            # Gives the agent loop full freedom to explore deeper downstream services within configured task limits
-            candidate_next_items = list(worker_result.discovered_next_steps)
-            for f in worker_result.findings:
-                if f.discovered_dependencies:
-                    for dep_symbol in f.discovered_dependencies:
-                        if dep_symbol not in candidate_next_items:
-                            candidate_next_items.append(f"dependency {dep_symbol} discovered in {f.file_path}")
-
-            if candidate_next_items and len(store.tasks) < self.max_total_tasks:
-                available_slots = self.max_total_tasks - len(store.tasks)
-                for next_item in candidate_next_items[:available_slots]:
-                    new_id = f"task_discovered_{len(store.tasks) + 1}"
-                    if new_id not in store.tasks:
-                        # If current task completed, the new task is immediately actionable (no unmet dependency blocker)
-                        deps = [] if worker_result.status == SubtaskStatus.COMPLETED else [current_task.id]
-                        new_task = store.create_task(
-                            task_id=new_id,
-                            title=f"Investigate {next_item[:60]}",
-                            description=f"Adaptive subtask spawned following {current_task.title}: {next_item}",
-                            search_strategy="Use search_repository, search_code, and read_file to inspect downstream code",
-                            dependencies=deps,
-                        )
-                        logger.info(f"[InvestigationOrchestrator] Spawned dynamic subtask '{new_id}': {new_task.title} (total tasks: {len(store.tasks)}/{self.max_total_tasks})")
-                        await self._emit_event({
-                            "type": "task-discovered",
-                            "task": {
-                                "id": new_task.id,
-                                "title": new_task.title,
-                                "description": new_task.description,
-                                "status": new_task.status.value,
-                                "dependencies": new_task.dependencies,
-                            },
-                        })
 
         # Ensure any remaining PENDING tasks whose dependencies were not met are transitioned to BLOCKED
         for task in store.tasks.values():

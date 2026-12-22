@@ -66,6 +66,26 @@ class InvestigationSubtask(BaseModel):
     duration_ms: float = Field(default=0.0, description="Time spent executing task")
 
 
+class PlannerEvaluationResult(BaseModel):
+    """
+    Planner decision after reviewing completed worker findings.
+    Determines whether gathered evidence is sufficient to synthesize the final answer
+    or whether additional broad, non-overlapping investigation tasks are required.
+    """
+    sufficient: bool = Field(
+        default=True,
+        description="True when available evidence adequately answers the original query and investigation should stop.",
+    )
+    reasoning: str = Field(
+        default="",
+        description="Concise explanation of why evidence is sufficient or what critical gap remains.",
+    )
+    additional_tasks: List[InvestigationSubtask] = Field(
+        default_factory=list,
+        description="Consolidated, meaningful subtasks to close critical missing gaps (empty when sufficient=True).",
+    )
+
+
 class WorkerTaskResult(BaseModel):
     """
     Structured response returned by the Local Worker upon finishing a subtask.

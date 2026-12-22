@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+import posixpath
+import re
+from typing import Any, Dict, List, Optional, Set
 from sqlalchemy.orm import Session
 
 from backend.agent.investigation.schemas import (
@@ -141,6 +143,74 @@ class InvestigationStateStore:
                 self.coverage_gaps.append(gap)
         for card in result.findings:
             self.save_finding(card)
+
+    def _normalize_text(self, value: str) -> str:
+        """Normalize free text for semantic task comparison."""
+        cleaned = value.strip().lower()
+        cleaned = re.sub(r"^(investigate|analyze|inspect|examine|verify|check|trace)\s+", "", cleaned)
+        cleaned = re.sub(r"[^a-z0-9/_.\-\s]+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned
+
+    def _normalize_entity(self, value: str) -> str:
+        """Normalize file paths and symbol identifiers for deduplication."""
+        cleaned = value.strip().replace("\\", "/").lower()
+        cleaned = re.sub(r"^(\./)+", "", cleaned)
+        # Drop line-range suffixes like path/to/file.py:10-40
+        cleaned = re.sub(r":\d+(?:-\d+)?$", "", cleaned)
+        if "/" in cleaned:
+            cleaned = posixpath.normpath(cleaned)
+        return cleaned
+
+    def has_semantic_duplicate(self, candidate: InvestigationSubtask) -> bool:
+        """
+        Return True if an existing task already covers the same investigation responsibility
+        by ID, normalized title, or complete overlap of normalized target entities.
+        """
+        cand_id = candidate.id.strip().lower()
+        cand_title = self._normalize_text(candidate.title)
+        cand_entities: Set[str] = {
+            self._normalize_entity(e) for e in candidate.target_entities if e and e.strip()
+        }
+        cand_basenames: Set[str] = {
+            posixpath.basename(e) for e in cand_entities if "/" in e or "." in e
+        }
+
+        for existing in self.tasks.values():
+            if existing.id.strip().lower() == cand_id:
+                return True
+
+            existing_title = self._normalize_text(existing.title)
+            if cand_title and existing_title and cand_title == existing_title:
+                return True
+
+            existing_entities: Set[str] = {
+                self._normalize_entity(e) for e in existing.target_entities if e and e.strip()
+            }
+            if cand_entities and existing_entities:
+                existing_basenames = {
+                    posixpath.basename(e) for e in existing_entities if "/" in e or "." in e
+                }
+                if cand_entities.issubset(existing_entities):
+                    return True
+                if cand_basenames and existing_basenames and cand_basenames.issubset(existing_basenames):
+                    # All referenced files are already assigned to an existing task
+                    return True
+
+        return False
+
+    def format_task_summary(self) -> str:
+        """Format a concise summary of all tasks and their statuses for planner evaluation."""
+        if not self.tasks:
+            return "No tasks executed yet."
+        lines = ["### Existing Investigation Tasks:"]
+        for t in self.tasks.values():
+            entities = f" | targets: {', '.join(t.target_entities)}" if t.target_entities else ""
+            err = f" | error: {t.error}" if t.error else ""
+            lines.append(
+                f"- `{t.id}` [{t.status.value}] {t.title} ({len(t.findings)} findings{entities}{err})"
+            )
+        return "\n".join(lines)
 
     def get_ready_tasks(self) -> List[InvestigationSubtask]:
         """Return tasks whose dependencies have all completed."""
