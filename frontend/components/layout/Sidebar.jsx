@@ -10,7 +10,6 @@ import {
   Search,
   Sparkles,
   GitMerge,
-  GitCompare,
   MessageCircle,
   Share2
 } from 'lucide-react';
@@ -24,7 +23,6 @@ const navItems = [
   { id: 'trace', label: 'Feature Tracing', icon: GitMerge, path: '/trace' },
   { id: 'explorer', label: 'File Explorer', icon: FolderTree, path: '/explorer' },
   { id: 'architecture', label: 'Architecture', icon: Network, path: '/architecture' },
-  { id: 'rim-comparison', label: 'RIM Comparison', icon: GitCompare, path: '/rim-comparison' },
   { id: 'workspace', label: 'AI Workspace IDE', icon: Sparkles, path: '/workspace' },
 ];
 
